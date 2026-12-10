@@ -168,6 +168,7 @@ The manifest file is required and must be placed in the provider's project root.
 | `description` | `LocalizedString` | Yes | Provider description, supports multi-language |
 | `site` | `LocalizedString` | Yes | Media platform name, supports multi-language |
 | `icon` | `string` | Yes | Path to icon file relative to provider root |
+| `cookieDomains` | `string[]` | No | Domains the login cookies apply to — the login UI writes captured cookies into the task's `BrowserContext` for these domains |
 | `version` | `string \| string[]` | No | Version check URL(s) for update checking |
 | `config` | `unknown[]` | No | Config schema for UI rendering. Config values are stored in the database by the server, not by the provider |
 
@@ -263,17 +264,57 @@ export default createMyProvider;
 | `version` | App version |
 | `getBrowserContext(key)` | Get the persistent Playwright `BrowserContext` for `key` (created on first use) |
 | `saveConfig(config)` | Save the entire task config to the database |
-| `addDownloadRecord(data)` | Add a download record |
-| `updateDownloadRecord(id, data)` | Update a download record |
-| `emitDownloadProgress(id, files)` | Emit download progress event |
+| `download(request)` | Download all files of one work — the core executes the transfers and owns the download record | `Promise<DownloadResult>` |
+| `onDownloadEvent(handler)` | Subscribe to download lifecycle events (optional) | `() => void` (unsubscribe) |
 | `emitTaskProgress(processed, total)` | Emit task progress event |
 | `emitQrcodeUpdate(image)` | Push a refreshed QR code image (data URL) to the UI |
 | `emitQrcodeScanResult(result)` | Report QR scan progress/result (`scanned` / `succeeded` / `failed`) |
 | `hasSuccessfulDownloadRecord(id)` | Check if already downloaded |
 | `hasPostDownloadRecord(id)` | Check if download exists |
 | `addLog(level, msg)` | Add a log entry |
-| `fs` | File system utilities |
+| `fs` | File system utilities (`existsSync`, `mkdirSync`, `readFileSync`, `writeFileSync`, `appendFileSync` — the latter streams large files to disk chunk by chunk) |
 | `path` | Path utilities |
+
+### Download API
+
+Providers **describe** what to download; the core **executes** the transfers
+(global concurrency queue, fixed retries, idle timeout, streamed to disk) and
+owns the download record — providers never write download records themselves.
+
+```typescript
+const result = await ctx.download({
+  postId: item.id,
+  author: item.author,
+  authorId: String(item.authorId),
+  desc: item.desc,
+  files: item.media.map((m) => ({
+    type: m.type,                        // MediaType
+    filename: m.filename,                // basename stored in the record
+    urls: m.urlCandidates,               // tried in order until one succeeds
+    headers: { Cookie: cookies },        // optional request headers
+    savePath: ctx.path.join(dir, m.filename),
+  })),
+  dataJson: { detailUrl: item.url, raw: item.raw },
+});
+
+if (!result.success) {
+  for (const f of result.files.filter((f) => !f.success)) {
+    ctx.addLog('warn', `Download failed: ${f.filename} — ${f.error}`);
+  }
+}
+```
+
+- Pass **all files of one work in a single request** — the record is keyed by
+  `postId` and the per-work state is aggregated from the per-file outcomes.
+- `files: []` records a failed "no download urls" entry by default; pass
+  `emptyOutcome: { success, message }` for other no-media outcomes (e.g. a
+  text-only work recorded as success).
+- Long names are clamped by the core to filesystem limits (the extension and
+  the unique tail of the filename are preserved), so record name, on-disk
+  basename and preview lookup always agree.
+- Optionally subscribe with `ctx.onDownloadEvent(handler)` for
+  `start` / `wait` / `complete` / `error` / `end` events (logging, progress);
+  the promise result already contains the full summary.
 
 ### QR Code Login
 
@@ -385,6 +426,56 @@ Storage is scoped to the current task and intended for provider-internal data (c
 | `stateMessage` | `string` | Status message |
 | `files` | `DownloadFile[]` | File list |
 | `dataJson` | `Record<string, unknown>` | Additional metadata |
+
+### DownloadFileRequest
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `type` | `MediaType` | File type |
+| `filename` | `string` | Filename including extension |
+| `urls` | `string[]` | Candidate source URLs, tried in order |
+| `headers` | `Record<string, string>?` | Extra request headers (Cookie, Referer, ...) |
+| `savePath` | `string` | Absolute destination path on disk |
+
+### DownloadRequest
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `postId` | `string` | Work identifier — also the download-record key |
+| `author` | `string?` | Author display name (record metadata) |
+| `authorId` | `string?` | Author platform ID (record metadata) |
+| `desc` | `string?` | Content description (record metadata) |
+| `files` | `DownloadFileRequest[]` | All files of this work |
+| `dataJson` | `Record<string, unknown>?` | Additional metadata with the record |
+| `emptyOutcome` | `{ success, message }?` | Outcome recorded when `files` is empty (default: failed "no download urls") |
+
+### DownloadEvent
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `type` | `'start' \| 'end' \| 'wait' \| 'complete' \| 'error'` | Lifecycle event type |
+| `postId` | `string` | Work identifier |
+| `filename` | `string?` | File the event refers to (absent on batch `start`/`end`) |
+| `size` | `number?` | Bytes written (on `complete`) |
+| `message` | `string?` | Failure message (on `error`) |
+
+### DownloadFileResult
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `filename` | `string` | Filename |
+| `success` | `boolean` | Whether the file was downloaded |
+| `size` | `number` | Bytes written to disk |
+| `url` | `string?` | The source URL that succeeded |
+| `error` | `string?` | Failure message when `success` is false |
+
+### DownloadResult
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `postId` | `string` | Work identifier |
+| `files` | `DownloadFileResult[]` | Per-file outcomes, in request order |
+| `success` | `boolean` | True when every file succeeded |
 
 ### TaskConfig
 

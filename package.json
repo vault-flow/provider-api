@@ -5,7 +5,7 @@
   "description": "TypeScript type definitions for vault-flow provider development",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/TanMusong/vault-flow-provider-api.git"
+    "url": "git+https://github.com/vault-flow/provider-api.git"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
